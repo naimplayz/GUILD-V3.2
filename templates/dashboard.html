@@ -1002,6 +1002,15 @@ const clanNameRetryAt = new Map();
 function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function escAttr(s){return esc(s);}
 
+// Live guild sync fail korle API "Guild <id>" placeholder dey — real name
+// cache kore rakhi jate guild name haray na.
+function isPlaceholderClanName(v){ return /^Guild\s+\d+$/i.test(String(v||"").trim()); }
+function preferClanName(...vals){
+    for(const v of vals){ const s=String(v||"").trim(); if(s && !isPlaceholderClanName(s)) return s; }
+    for(const v of vals){ const s=String(v||"").trim(); if(s) return s; }
+    return "";
+}
+
 function toast(msg, type="info"){
     const w = document.getElementById("toast-wrap");
     const t = document.createElement("div");
@@ -1117,8 +1126,12 @@ async function loadBots(){
             const clanId = String(team.clan_id || team.guild_id || "");
             const sc = (d.clans && d.clans[clanId]) || null;
             if (sc && sc.clan_name && (sc.sync_ok || !(team.clan_info && team.clan_info.sync_ok))) {
-                team.clan_info = Object.assign({}, team.clan_info || {}, sc);
-                team.clan_name = sc.clan_name;
+                const _scName = String(sc.clan_name);
+                const _haveReal = team.clan_name && !isPlaceholderClanName(team.clan_name);
+                if (sc.sync_ok || !isPlaceholderClanName(_scName) || !_haveReal) {
+                    team.clan_info = Object.assign({}, team.clan_info || {}, sc);
+                    team.clan_name = preferClanName(_scName, team.clan_name);
+                }
             }
             const alreadySynced = Boolean(team.clan_info && team.clan_info.sync_ok && !/^Guild\s+\d+$/i.test(String(team.clan_name || "")));
             if(alreadySynced && clanNameCache.has(clanId)){
@@ -1132,12 +1145,18 @@ async function loadBots(){
                 const cr = await fetch("/api/clan/info?clan_id=" + encodeURIComponent(clanId) + "&region=" + encodeURIComponent(team.region || "BD"));
                 const cd = await cr.json();
                 if(cd.ok && cd.clan_name){
-                    team.clan_name = cd.clan_name;
-                    team.clan_info = cd;
-                    if (!d.clans) d.clans = {};
-                    d.clans[clanId] = Object.assign({}, d.clans[clanId] || {}, cd);
-                    if (cd.sync_ok && !/^Guild\s+\d+$/i.test(cd.clan_name)) {
-                        clanNameCache.set(clanId, cd.clan_name);
+                    const _cdName = String(cd.clan_name);
+                    const _haveReal = team.clan_name && !isPlaceholderClanName(team.clan_name);
+                    if (cd.sync_ok || !isPlaceholderClanName(_cdName) || !_haveReal) {
+                        const _merged = Object.assign({}, team.clan_info || {}, cd);
+                        if (_haveReal && isPlaceholderClanName(_cdName)) _merged.clan_name = team.clan_name;
+                        team.clan_info = _merged;
+                        team.clan_name = preferClanName(_merged.clan_name, team.clan_name);
+                        if (!d.clans) d.clans = {};
+                        d.clans[clanId] = Object.assign({}, d.clans[clanId] || {}, _merged);
+                        if (cd.sync_ok && !isPlaceholderClanName(_cdName)) {
+                            clanNameCache.set(clanId, _cdName);
+                        }
                     }
                 }
             }catch(e){}
@@ -1409,7 +1428,7 @@ function renderClanBundleParts(cid, clanTeams, accs, logs, statsData){
     const cInfo = (teamInfo.sync_ok || (!statsInfo.sync_ok && teamInfo.clan_name))
         ? Object.assign({}, statsInfo, teamInfo)
         : Object.assign({}, teamInfo, statsInfo);
-    const clanName = cInfo.clan_name || first.clan_name || ("Guild " + cid);
+    const clanName = preferClanName(cInfo.clan_name, statsInfo.clan_name, first.clan_name, teamInfo.clan_name) || ("Guild " + cid);
     const region = String(cInfo.region || first.region || "BD").toUpperCase();
     const lv = Number(cInfo.level || 1);
     const slogan = cInfo.slogan || "NAIM Automated Glory Squad";
@@ -1879,7 +1898,7 @@ function showGuildDetails(groupId){
         <div class="dtl-kpis">
             <div class="dtl-kpi">
                 <div class="k">Guild & Region</div>
-                <div class="v">${esc(cInfo.clan_name || team.clan_name || ("Guild " + clanId))}</div>
+                <div class="v">${esc(preferClanName(cInfo.clan_name, team.clan_name) || ("Guild " + clanId))}</div>
                 <div class="s">ID ${esc(clanId)} · ${esc(team.region || "BD")} · #${esc(gid)}</div>
             </div>
             <div class="dtl-kpi">

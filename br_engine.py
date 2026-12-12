@@ -2006,7 +2006,7 @@ async def reply_for(frame, key, mask, ack_key=104, ping_key=109, hello_key=91, a
 
 _PROC_T0 = time.monotonic()
 
-async def keepalive_ping(sock, ip, port, key_bytes, mask, stop_event):
+async def keepalive_ping(sock, ip, port, key_bytes, mask, stop_event, health=None):
     nr = _sync_layouts_from_mask(mask)[1]
     ping_keys = [102, 109, 105, 108, 107, 110, 111, 112]
     loop = asyncio.get_running_loop()
@@ -2015,15 +2015,41 @@ async def keepalive_ping(sock, ip, port, key_bytes, mask, stop_event):
         pk = ping_keys[i % len(ping_keys)]
         counter = (int((time.monotonic() - _PROC_T0) * 1000) + 120000) & 4294967295
         pkt = _sync_build_packet(pk, nr, 0, 3, None, 0, struct.pack('<I', counter) + b'\x00\x00', key_bytes, encrypted=False)
+        ok = False
         try:
+            if getattr(sock, 'is_closing', lambda: False)():
+                break
             res = _udp_send(loop, sock, pkt, (ip, port))
             if res is not None:
                 await res
+            ok = True
         except Exception:
             pass
+        urgent = bool(health and health.get('urgent'))
+        # Silence/urgent mode: extra heartbeat so the server sees us alive
+        if urgent and (i % 2 == 1):
+            try:
+                hb = _sync_build_packet(104, nr, 0, 2, None, 1, b'\x01\x00', key_bytes)
+                res2 = _udp_send(loop, sock, hb, (ip, port))
+                if res2 is not None:
+                    await res2
+                ok = True
+            except Exception:
+                pass
+        if health is not None:
+            if ok:
+                health['tx_ok'] = int(health.get('tx_ok', 0)) + 1
+                health['tx_fail'] = 0
+            else:
+                health['tx_fail'] = int(health.get('tx_fail', 0)) + 1
         i += 1
+        interval = _adaptive_ping_interval()
+        if urgent:
+            interval = 1.1
+        elif health is not None and int(health.get('tx_fail', 0)) >= 3:
+            interval = min(interval, 1.6)
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=bypass_packet_jitter(_adaptive_ping_interval(), 0.3))
+            await asyncio.wait_for(stop_event.wait(), timeout=bypass_packet_jitter(interval, 0.3))
         except asyncio.TimeoutError:
             pass
 
@@ -2684,15 +2710,21 @@ class _MatchUDPProtocol(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data, addr):
-        self.on_pkt(data, addr)
+        try:
+            self.on_pkt(data, addr)
+        except Exception:
+            pass
 
     def error_received(self, exc):
-        self.on_err(exc)
+        try:
+            self.on_err(exc)
+        except Exception:
+            pass
 
 async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, account_id, player_region, client_version, key, iv, match_index, on_match_complete=None, bot_uid=None, sharded_worker=False):
     global _LIVE_UDP_GAMES
     _LIVE_UDP_GAMES += 1
-    t0 = time.time()
+    t0 = time.monotonic()
     ping_task = anti_task = move_task = tick_task = None
     transport = None
     ping_stop = asyncio.Event()
@@ -2717,12 +2749,25 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
         local_closed = False
         send_lock = asyncio.Lock()
         anti_started = False
-        last_activity = time.time()
+        last_activity = time.monotonic()
         last_game_activity = 0.0
         has_seen_game_sync = False
         consecutive_resets = 0
         thunder_bytes = bytes.fromhex(thunder)
         sharma_bytes = bytes.fromhex(sharma)
+        health = {
+            'tx_ok': 0,
+            'tx_fail': 0,
+            'urgent': False,
+            'recoveries': 0,
+            'last_recovery': 0.0,
+            'last_hello': time.monotonic(),
+            'startup_at': 0.0,
+            'startup_retries': 0,
+            'startup_resending': False,
+            'worker_restarts': 0,
+            'last_worker_restart': 0.0,
+        }
 
         def _on_datagram(resp, saddr):
             nonlocal last_activity, last_game_activity, has_seen_game_sync, consecutive_resets, ack_state, join_match_rcv, completed, local_closed
@@ -2733,7 +2778,7 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
             frame = _sync_decode_packet(resp, udp_key_bytes, match_code, needed_cmds=_want_cmds)
             if not frame:
                 return
-            now_pkt = time.time()
+            now_pkt = time.monotonic()
             last_activity = now_pkt
             consecutive_resets = 0
             try:
@@ -2826,9 +2871,11 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
             is_reset = isinstance(exc, ConnectionResetError) or getattr(exc, 'winerror', 0) in (10054, 10053, 10052) or getattr(exc, 'errno', 0) in (111, 104)
             if is_reset:
                 consecutive_resets += 1
-                if ack_state == 'thunder_sharma_sent' and consecutive_resets >= 5 and (time.time() - t0 >= 45.0):
+                health['urgent'] = True
+                _now = time.monotonic()
+                if ack_state == 'thunder_sharma_sent' and consecutive_resets >= 5 and (_now - t0 >= 45.0):
                     wake_event.set()
-                elif consecutive_resets >= 6 and (time.time() - t0 >= 20.0):
+                elif consecutive_resets >= 6 and (_now - t0 >= 20.0):
                     wake_event.set()
 
         transport, _ = await loop.create_datagram_endpoint(lambda: _MatchUDPProtocol(_on_datagram, _on_udp_err), local_addr=('0.0.0.0', 0))
@@ -2840,8 +2887,8 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
         hello_tag = f'{account_id}_{random.randint(1000, 9999)}'
         hello = _sync_build_hello_packet(hello_tag, udp_key_bytes, match_code)
         transport.sendto(bytes.fromhex(hello), (rip, port))
-        ping_task = asyncio.create_task(keepalive_ping(transport, rip, port, udp_key_bytes, match_code, ping_stop))
-        last_activity = time.time()
+        ping_task = asyncio.create_task(keepalive_ping(transport, rip, port, udp_key_bytes, match_code, ping_stop, health=health))
+        last_activity = time.monotonic()
         print_info(f'[MATCH #{match_index}] UDP Handshake -> {server_ip_port}')
 
         async def start_workers():
@@ -2866,6 +2913,7 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
                 try:
                     transport.sendto(thunder_bytes, (rip, port))
                     thunder_sent = True
+                    health['startup_at'] = time.monotonic()
                     await asyncio.sleep(bypass_jitter(0.02, 0.01))
                     ack = _sync_build_packet(104, nr_mask, 0, 2, None, 1, b'\x01\x00', udp_key_bytes)
                     transport.sendto(ack, (rip, port))
@@ -2877,8 +2925,28 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
                 except Exception as e:
                     print_error(f'[MATCH #{match_index}] startup: {e}')
 
+        async def resend_startup():
+            if health['startup_retries'] >= 3 or health.get('startup_resending'):
+                return
+            health['startup_resending'] = True
+            try:
+                async with send_lock:
+                    transport.sendto(thunder_bytes, (rip, port))
+                    await asyncio.sleep(bypass_jitter(0.02, 0.01))
+                    ack = _sync_build_packet(104, nr_mask, 0, 2, None, 1, b'\x01\x00', udp_key_bytes)
+                    transport.sendto(ack, (rip, port))
+                    await asyncio.sleep(bypass_jitter(0.04, 0.01))
+                    transport.sendto(sharma_bytes, (rip, port))
+                    health['startup_at'] = time.monotonic()
+                    health['startup_retries'] = int(health['startup_retries']) + 1
+                    print_warning(f'[MATCH #{match_index}] Startup resend #{health["startup_retries"]} (no server reply yet)')
+            except Exception:
+                pass
+            finally:
+                health['startup_resending'] = False
+
         while not local_closed:
-            now = time.time()
+            now = time.monotonic()
             if now - t0 > 3600 or (now - t0 > MAX_MATCH_DURATION and (last_game_activity == 0.0 or now - last_game_activity > 45.0)):
                 print_warning(f'[MATCH #{match_index}] Safety cap reached at {int(now - t0)}s')
                 if ack_state == 'thunder_sharma_sent' and has_seen_game_sync:
@@ -2889,17 +2957,48 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code, accoun
             if ack_state == 'ready_to_send_thunder' and (not thunder_sent):
                 await start_startup_safe(send_startup)
             elif ack_state == 'waiting_for_hello_reply':
-                if now - last_activity > 5.0:
+                if now - health['last_hello'] > 3.0:
                     try:
                         hp = _sync_build_hello_packet(hello_tag, udp_key_bytes, match_code)
                         transport.sendto(bytes.fromhex(hp), (rip, port))
                     except Exception:
                         pass
-                    last_activity = now
-                if now - t0 > 25.0:
+                    health['last_hello'] = now
+                if now - t0 > 45.0:
                     print_warning(f'[MATCH #{match_index}] Handshake timeout')
                     break
             elif ack_state == 'thunder_sharma_sent':
+                silence = now - last_activity
+                health['urgent'] = bool(silence > 4.0 or int(health.get('tx_fail', 0)) >= 3)
+                _udp_open = not getattr(transport, 'is_closing', lambda: False)()
+                if _udp_open and (ping_task is None or ping_task.done()):
+                    ping_task = asyncio.create_task(keepalive_ping(transport, rip, port, udp_key_bytes, match_code, ping_stop, health=health))
+                if _udp_open and anti_started and (now - health['last_worker_restart'] > 1.5):
+                    _restarted = False
+                    if tick_task is None or tick_task.done():
+                        tick_task = asyncio.create_task(phase_tick_2000_worker(transport, rip, port, udp_key_bytes, match_code, move_state, move_stop))
+                        _restarted = True
+                    if move_task is None or move_task.done():
+                        move_task = asyncio.create_task(auto_move_loop(transport, rip, port, udp_key_bytes, match_code, move_state, move_stop, label=f' #{match_index}'))
+                        _restarted = True
+                    if ENABLE_LEGACY_ANTI_AFK_FIRE and (anti_task is None or anti_task.done()):
+                        anti_task = asyncio.create_task(anti_afk_worker(transport, rip, port, udp_key_bytes, match_code, account_id, anti_stop, match_index))
+                        _restarted = True
+                    if _restarted:
+                        health['worker_restarts'] = int(health['worker_restarts']) + 1
+                        health['last_worker_restart'] = now
+                        print_warning(f'[UDP-WORKER] #{match_index} worker restart #{health["worker_restarts"]} (silence {int(silence)}s)')
+                if health['startup_at'] and (not has_seen_game_sync) and last_activity <= health['startup_at'] and (now - health['startup_at'] > 2.5):
+                    asyncio.create_task(resend_startup())
+                if silence > 8.0 and int(health['recoveries']) < 4 and (now - float(health['last_recovery']) > 6.0):
+                    health['recoveries'] = int(health['recoveries']) + 1
+                    health['last_recovery'] = now
+                    try:
+                        hp = _sync_build_hello_packet(hello_tag, udp_key_bytes, match_code)
+                        transport.sendto(bytes.fromhex(hp), (rip, port))
+                    except Exception:
+                        pass
+                    print_warning(f'[UDP-RECOVER] #{match_index} silence {int(silence)}s -> re-handshake #{health["recoveries"]}')
                 udp_dead = (now - last_activity > MATCH_IDLE_TIMEOUT) and (now - t0 >= MATCH_IDLE_TIMEOUT)
                 game_dead = has_seen_game_sync and last_game_activity > 0.0 and (now - last_game_activity > MATCH_GAME_IDLE_TIMEOUT)
                 reset_dead = (consecutive_resets >= 5) and (now - t0 >= 45.0)
@@ -4640,6 +4739,44 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                                         print_colored(f'[PK] Room={match_code} Server={server_ip_port} Key={udp_key}', Colors.MAGENTA)
                                 except Exception:
                                     pass
+                                # ---- Squad match sync (3/1 imbalance fix) ----
+                                # Sob squad member ek e room code na dekhe kono ekjon
+                                # match e na dhuke. Na hole 3 jon khele 1 jon baki
+                                # theke jay. Ekhane 2.5s wait kori.
+                                _join_ok = True
+                                if TEAM_MODE:
+                                    try:
+                                        async with ts['lock']:
+                                            _expected = min(TEAM_SIZE, max(1, len(ts.get('peers') or {}) + 1))
+                                        _code = str(match_code)
+                                        async with ts['lock']:
+                                            _sync_map = dict(ts.get('match_sync') or {})
+                                            _sync_map[uid_str] = (_code, time.monotonic())
+                                            ts['match_sync'] = _sync_map
+                                        _deadline = time.monotonic() + 1.8
+                                        _fresh = []
+                                        while time.monotonic() < _deadline:
+                                            async with ts['lock']:
+                                                _sync_map = dict(ts.get('match_sync') or {})
+                                            _nowm = time.monotonic()
+                                            _fresh = [v for v in _sync_map.values() if v and v[0] == _code and (_nowm - v[1]) <= 20.0]
+                                            if len(_fresh) >= _expected:
+                                                break
+                                            await asyncio.sleep(0.05)
+                                        async with ts['lock']:
+                                            _sync_map = dict(ts.get('match_sync') or {})
+                                        _nowm = time.monotonic()
+                                        _fresh = [v for v in _sync_map.values() if v and v[0] == _code and (_nowm - v[1]) <= 20.0]
+                                        _join_ok = len(_fresh) >= _expected
+                                        if not _join_ok:
+                                            print_warning(f'[SQUAD-SYNC] {uid_str}: only {len(_fresh)}/{_expected} bots got room {_code} -> abort, squad restart')
+                                    except Exception:
+                                        _join_ok = True
+                                if not _join_ok:
+                                    await _trigger_squad_restart(ts, 'Squad match sync failed')
+                                    await _close_writer_fast(writer)
+                                    await asyncio.sleep(0.2)
+                                    break
                                 acc_tok = current_account_data.get('access_token', '') if current_account_data else ''
                                 mid, mp = (BR_MODE_ID, BR_MAP_ID)
                                 tag = 'BATTLE_ROYALE'
@@ -4739,7 +4876,12 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                     reconnects = 0
                     await asyncio.sleep(0.5)
                     continue
-                await asyncio.sleep(bypass_human_reconnect_delay(reconnects))
+                if reconnects <= 2:
+                    _rc_delay = bypass_human_reconnect_delay(reconnects)
+                else:
+                    # Server bar-bar drop korche: exponential backoff + jitter
+                    _rc_delay = min(6.0, 0.4 * (2 ** (reconnects - 2))) + random.uniform(0.0, 0.45)
+                await asyncio.sleep(_rc_delay)
             finally:
                 conn_team_active['flag'] = False
                 for tk in (team_coord_task, member_trigger_task, gateway_ping_task):
@@ -5137,6 +5279,7 @@ async def run_account_worker(ad, label, group_id=None, clan_id=None):
             await asyncio.gather(*_bg_tasks, return_exceptions=True)
 
 async def account_loop_guest(uid, password, region_override=None, clan_override=None, group_id=None):
+    _fail = 0
     while True:
         try:
             print_info(f'[LOGIN] Guest {uid}...')
@@ -5153,20 +5296,31 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
                     pass
                 break
             if not ad:
-                print_error(f'Login failed {uid}, retry 2s')
+                _fail = min(_fail + 1, 6)
+                _wait = min(30.0, 2.0 * (2 ** (_fail - 1))) + random.uniform(0.0, 1.0)
+                print_error(f'Login failed {uid}, retry {_wait:.1f}s')
                 try:
                     bot_state.update_status(str(uid), 'ERROR')
                 except Exception:
                     pass
-                await asyncio.sleep(2)
+                await asyncio.sleep(_wait)
                 continue
             if region_override:
                 ad['region'] = region_override
             if ad.get('account_id'):
                 bot_state.register_account(uid=str(ad['account_id']), nickname=ad.get('nickname', f"Player_{ad['account_id']}"), region=ad.get('region', 'BD'), level=ad.get('level', 1), exp=ad.get('exp', 0), likes=ad.get('likes', 0), token=ad.get('token'), auth_uid=str(uid))
+            _run_t0 = time.monotonic()
             await run_account_worker(ad, uid, group_id=group_id, clan_id=clan_override)
-            print_warning(f'Session end {uid}, reconnect 0.15s')
-            await asyncio.sleep(0.15)
+            _ran = time.monotonic() - _run_t0
+            if _ran >= 15.0:
+                _fail = 0
+                _wait = 0.15
+                print_warning(f'Session end {uid}, reconnect 0.15s')
+            else:
+                _fail = min(_fail + 1, 6)
+                _wait = min(20.0, 0.5 * (2 ** (_fail - 1))) + random.uniform(0.0, 0.5)
+                print_warning(f'Session end {uid} after {int(_ran)}s, reconnect {_wait:.1f}s')
+            await asyncio.sleep(_wait)
         except asyncio.CancelledError:
             print_warning(f'Worker {uid} stopped')
             cancel_matches_for_uid(uid, force=False)

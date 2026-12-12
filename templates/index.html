@@ -254,6 +254,12 @@ let clientHistoryFallback = [];
 let _indexLoading = false;
 
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));}
+function isPlaceholderClanName(v){ return /^Guild\s+\d+$/i.test(String(v||"").trim()); }
+function preferClanName(...vals){
+  for(const v of vals){ const s=String(v||"").trim(); if(s && !isPlaceholderClanName(s)) return s; }
+  for(const v of vals){ const s=String(v||"").trim(); if(s) return s; }
+  return "";
+}
 function toast(msg,type="success"){const n=document.createElement("div");n.className="toast "+type;n.textContent=msg;$("toasts").appendChild(n);setTimeout(()=>n.remove(),3200);}
 async function request(url,options={}){const r=await fetch(url,options);let d;try{d=await r.json()}catch{throw Error("Unreadable server response")};if(!r.ok)throw Error(d.error||"Request failed");return d;}
 
@@ -265,7 +271,7 @@ function getAccountGuildInfo(a){
     if (ids.has(uid) || (auth && ids.has(auth)) || (a.clan_id && String(a.clan_id) === String(t.clan_id))) {
       return {
         clanId: String(t.clan_id || a.clan_id || ""),
-        clanName: (t.clan_info && t.clan_info.clan_name) || t.clan_name || (a.clan_id ? `Guild ${a.clan_id}` : "Solo / Unassigned")
+        clanName: preferClanName(t.clan_info && t.clan_info.clan_name, t.clan_name) || (a.clan_id ? `Guild ${a.clan_id}` : "Solo / Unassigned")
       };
     }
   }
@@ -273,7 +279,7 @@ function getAccountGuildInfo(a){
   const cObj = cid ? clanMap[cid] : null;
   return {
     clanId: cid,
-    clanName: (cObj && cObj.clan_name) || (cid ? `Guild ${cid}` : "Standalone Bot")
+    clanName: preferClanName(cObj && cObj.clan_name) || (cid ? `Guild ${cid}` : "Standalone Bot")
   };
 }
 
@@ -311,7 +317,7 @@ function renderGuildIndexer(){
   byClan.forEach((teams, cid) => {
     const first = teams[0] || {};
     const cInfo = clanMap[cid] || first.clan_info || {};
-    const name = cInfo.clan_name || first.clan_name || `Guild ${cid}`;
+    const name = preferClanName(cInfo.clan_name, first.clan_name, (first.clan_info||{}).clan_name) || `Guild ${cid}`;
     const region = String(cInfo.region || first.region || "BD").toUpperCase();
     const lv = Number(cInfo.level || 1);
     const members = Number(cInfo.member_count || 0);

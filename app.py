@@ -3350,13 +3350,95 @@ def _pick_clan_auth(region: str = "BD") -> Tuple[str, str]:
     return "", _default_client_url(region)
 
 
-def _extract_guild_main_info(raw_bytes: bytes, cid: str, default_region: str) -> Optional[Tuple[Dict[str, Any], Dict[str, int]]]:
-    if not raw_bytes or len(raw_bytes) < 10:
+def _pb_first_bytes(fields: dict, fn: int):
+    for wt, val in (fields.get(fn) or []):
+        if wt == "bytes":
+            return val
+    return None
+
+
+def _pb_first_int(fields: dict, fn: int, default: int = 0) -> int:
+    for wt, val in (fields.get(fn) or []):
+        if wt == "varint":
+            return int(val)
+    return default
+
+
+def _pb_first_str(fields: dict, fn: int, default: str = "") -> str:
+    b = _pb_first_bytes(fields, fn)
+    if b is None:
+        return default
+    try:
+        return b.decode("utf-8")
+    except Exception:
+        return default
+
+
+def _looks_like_guild_info(fields: dict) -> bool:
+    if not fields:
+        return False
+    if _pb_first_int(fields, 1, 0) <= 0:
+        return False
+    return bool(_pb_first_bytes(fields, 2) or _pb_first_int(fields, 4, 0) or _pb_first_int(fields, 5, 0))
+
+
+def _guild_info_from_fields(gi: dict, top: Optional[dict], cid: str, default_region: str):
+    gid = _pb_first_int(gi, 1, 0)
+    name = _pb_first_str(gi, 2, "")
+    if not gid and not name:
         return None
-    for off in (0, 64, 48, 32, 16):
-        if len(raw_bytes) <= off + 6:
+    info = {
+        "clan_id": str(gid or cid),
+        "clan_name": name or f"Guild {cid}",
+        "captain_uid": _pb_first_int(gi, 4, 0),
+        "level": _pb_first_int(gi, 5, 1) or 1,
+        "capacity": _pb_first_int(gi, 6, 55) or 55,
+        "member_count": _pb_first_int(gi, 7, 0),
+        "slogan": _pb_first_str(gi, 12, "") or _pb_first_str(gi, 11, ""),
+        "region": (_pb_first_str(gi, 13, "") or str(default_region or "BD")).upper(),
+        "honor_points": _pb_first_int(gi, 39, 0),
+        "total_glory": _pb_first_int(gi, 36, 0),
+        "weekly_glory": _pb_first_int(gi, 37, 0),
+        "next_reward_at": _pb_first_int(top or {}, 4, 0),
+    }
+    m_map: Dict[str, int] = {}
+    for wt, raw in ((top or {}).get(2) or []):
+        if wt != "bytes":
+            continue
+        me = _raw_fields_multi(raw)
+        if not me:
+            continue
+        bi = _raw_fields_multi(_pb_first_bytes(me, 1) or b"")
+        muid = str(_pb_first_int(bi, 1, 0))
+        if muid and muid != "0":
+            m_map[muid] = int(_pb_first_int(me, 10, 0) or _pb_first_int(me, 13, 0) or _pb_first_int(me, 11, 0))
+    return info, m_map
+
+
+def _extract_guild_main_info(raw_bytes: bytes, cid: str, default_region: str) -> Optional[Tuple[Dict[str, Any], Dict[str, int]]]:
+    if not raw_bytes or len(raw_bytes) < 6:
+        return None
+    # Response-e kokhono choto header thake. Raw protobuf diye parse kori —
+    # GetClanMainPageInfo (GuildInfoResponse) ar GetClanInfoByClanID (GuildInfo)
+    # dui format-i support kore, tai guild name miss hoy na.
+    for off in (0, 64, 48, 32, 16, 80, 8, 4):
+        if len(raw_bytes) <= off + 4:
             continue
         chunk = raw_bytes[off:]
+        top = _raw_fields_multi(chunk)
+        if not top:
+            continue
+        embedded = _pb_first_bytes(top, 1)
+        if embedded:
+            gi = _raw_fields_multi(embedded)
+            if _looks_like_guild_info(gi):
+                parsed = _guild_info_from_fields(gi, top, cid, default_region)
+                if parsed:
+                    return parsed
+        if _looks_like_guild_info(top):
+            parsed = _guild_info_from_fields(top, None, cid, default_region)
+            if parsed:
+                return parsed
         try:
             resp_pb = infoClan_pb2.GuildInfoResponse()
             resp_pb.ParseFromString(chunk)
@@ -3432,13 +3514,22 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
                         "Host": base_url.replace("https://", "").replace("http://", "").split("/")[0],
                     }
                     try:
-                        r = await hc.post(f"{base_url}/GetClanMainPageInfo", headers=hdrs, content=payload)
-                        if r.status_code == 200 and r.content and len(r.content) >= 10:
-                            parsed = _extract_guild_main_info(r.content, cid, region)
-                            if parsed:
-                                info_res, m_map = parsed
-                                member_glory_map.update(m_map)
-                                sync_ok = True
+                        # Endpoint fallback: kono server-e GetClanMainPageInfo
+                        # fail korle GetClanInfoByClanID / BatchGetClanInfoByClanIDs.
+                        for _ep in ("/GetClanMainPageInfo", "/GetClanInfoByClanID", "/BatchGetClanInfoByClanIDs"):
+                            try:
+                                r = await hc.post(f"{base_url}{_ep}", headers=hdrs, content=payload)
+                                if r.status_code == 200 and r.content and len(r.content) >= 6:
+                                    parsed = _extract_guild_main_info(r.content, cid, region)
+                                    if parsed:
+                                        info_res, m_map = parsed
+                                        member_glory_map.update(m_map)
+                                        sync_ok = True
+                                        break
+                                elif r.status_code not in (400, 404):
+                                    print(f"[CLAN] {_ep} {cid} HTTP {r.status_code}")
+                            except Exception:
+                                continue
                         try:
                             rm = await hc.post(f"{base_url}/GetClanMembers", headers=hdrs, content=payload)
                             if rm.status_code == 200 and rm.content and len(rm.content) >= 6:
