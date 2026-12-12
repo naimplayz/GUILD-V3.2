@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+accounts.json
+users.json
+coupons.json
+team_*.json
+notices.json
+clan_history.json
+*.log
