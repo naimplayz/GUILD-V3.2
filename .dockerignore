@@ -1,0 +1,15 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+*.log
+.venv
+venv
+accounts.json
+users.json
+coupons.json
+notices.json
+clan_history.json
+team_*.json
+teams
